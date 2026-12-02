@@ -16,6 +16,7 @@ import { BUNDLED_PRESETS, generatePresetDataset } from "./presets/trainingData";
 import { useDspWorker } from "./hooks/useDspWorker";
 import { computeRegionStats } from "./dsp/mathEngine";
 import { computeVirtualTps } from "./dsp/virtualTps";
+import { computeVirtualRpm, alignGpsSpeed, GPS_SPEED_OFFSET_SEC } from "./dsp/virtualRpm";
 
 import MultiTraceChart from "./charts/MultiTraceChart";
 import SandboxGGChart from "./charts/SandboxGGChart";
@@ -315,6 +316,79 @@ const alignGpsSeriesToTrack = (points, geoData) => {
 
         return { ...p, lat, lon };
     });
+};
+
+const timeAlignGpsSeries = (points, offsetSec = GPS_SPEED_OFFSET_SEC) => {
+    const n = points.length;
+    if (n === 0) return points;
+
+    let effectiveFs = 25;
+    if (n >= 2) {
+        const dtMs = (points[n - 1].time - points[0].time) / (n - 1);
+        if (Number.isFinite(dtMs) && dtMs > 0) {
+            effectiveFs = 1000 / dtMs;
+        }
+    }
+
+    const k = Math.round(offsetSec * effectiveFs);
+    if (k === 0) return points.map((p) => ({ ...p }));
+
+    let firstValid = null;
+    for (let i = 0; i < n; i++) {
+        if (points[i].valid) {
+            firstValid = points[i];
+            break;
+        }
+    }
+    if (!firstValid) return points.map((p) => ({ ...p }));
+
+    let lastValidLat = firstValid.lat;
+    let lastValidLon = firstValid.lon;
+    const out = new Array(n);
+
+    for (let i = 0; i < n; i++) {
+        const srcIdx = i + k;
+        if (srcIdx >= 0 && srcIdx < n && points[srcIdx].valid) {
+            lastValidLat = points[srcIdx].lat;
+            lastValidLon = points[srcIdx].lon;
+        }
+        out[i] = {
+            ...points[i],
+            lat: lastValidLat,
+            lon: lastValidLon,
+            valid: true
+        };
+    }
+
+    return out;
+};
+
+const shiftGatesTimes = (gatesTimes, offsetMs) => {
+    if (!gatesTimes || !Array.isArray(gatesTimes.lap_data) || !Number.isFinite(offsetMs) || offsetMs === 0) {
+        return gatesTimes;
+    }
+
+    const shiftedLaps = gatesTimes.lap_data.map((lap) => {
+        if (!lap || typeof lap !== "object") return lap;
+        const nextLap = { ...lap };
+        Object.keys(nextLap).forEach((key) => {
+            const rawVal = nextLap[key];
+            if (
+                rawVal !== null &&
+                rawVal !== "" &&
+                (/^(S0|S1|S2|S3|ts)$/i.test(key) || /^T\d+/i.test(key)) &&
+                Number.isFinite(Number(rawVal))
+            ) {
+                nextLap[key] = Number(rawVal) - offsetMs;
+            }
+        });
+        return nextLap;
+    });
+
+    return {
+        ...gatesTimes,
+        lap_data: shiftedLaps
+    };
 };
 
 const normalizeGatesList = (gatesJson) => {
@@ -761,7 +835,8 @@ export default function SandBox() {
         if (!hasGps) return rawFileData;
 
         const smoothed = smoothGpsSeries(rawGps);
-        const aligned = geoData ? alignGpsSeriesToTrack(smoothed, geoData) : smoothed;
+        const trackAligned = geoData ? alignGpsSeriesToTrack(smoothed, geoData) : smoothed;
+        const aligned = timeAlignGpsSeries(trackAligned, GPS_SPEED_OFFSET_SEC);
 
         const updatedRows = rows.map((row, idx) => {
             const pt = aligned[idx];
@@ -772,17 +847,24 @@ export default function SandBox() {
         let updatedGatesTimes = rawFileData.Gates_times || null;
         if (gatesJson) {
             const crossings = detectGateCrossings(aligned, gatesJson, 12.0);
-            updatedGatesTimes = buildGatesTimesFromCrossings(
+            const rebuilt = buildGatesTimesFromCrossings(
                 crossings,
                 gatesJson,
                 rawFileData.Gates_times
             );
+            updatedGatesTimes =
+                rebuilt === rawFileData.Gates_times
+                    ? shiftGatesTimes(rawFileData.Gates_times, GPS_SPEED_OFFSET_SEC * 1000)
+                    : rebuilt;
+        } else if (updatedGatesTimes) {
+            updatedGatesTimes = shiftGatesTimes(updatedGatesTimes, GPS_SPEED_OFFSET_SEC * 1000);
         }
 
         return {
             ...rawFileData,
             rows: updatedRows,
-            Gates_times: updatedGatesTimes
+            Gates_times: updatedGatesTimes,
+            _gpsTimeAligned: true
         };
     }, [rawFileData, geoData, gatesJson]);
 
@@ -831,6 +913,24 @@ export default function SandBox() {
         return buildTypedTelemetryStore(effectiveFileData, activeTimeWindow);
     }, [effectiveFileData, activeTimeWindow]);
 
+    const alignedRawChannels = useMemo(() => {
+        const raw = baseStore.rawChannels;
+        if (!raw) return raw;
+        const next = { ...raw };
+        if (raw.GPS_Speed) {
+            next.GPS_Speed = alignGpsSpeed(raw.GPS_Speed, baseStore.timeMs, baseStore.fs);
+        }
+        if (!effectiveFileData?._gpsTimeAligned) {
+            if (raw.GPS_Latitude) {
+                next.GPS_Latitude = alignGpsSpeed(raw.GPS_Latitude, baseStore.timeMs, baseStore.fs);
+            }
+            if (raw.GPS_Longitude) {
+                next.GPS_Longitude = alignGpsSpeed(raw.GPS_Longitude, baseStore.timeMs, baseStore.fs);
+            }
+        }
+        return next;
+    }, [baseStore.rawChannels, baseStore.timeMs, baseStore.fs, effectiveFileData?._gpsTimeAligned]);
+
     useEffect(() => {
         let cancelled = false;
         const recomputeRecipes = async () => {
@@ -838,14 +938,14 @@ export default function SandBox() {
             const nextResiduals = {};
 
             for (const r of recipes) {
-                const src = baseStore.rawChannels[r.sourceKey];
+                const src = alignedRawChannels[r.sourceKey];
                 if (!src || src.length === 0) continue;
 
                 try {
                     if (r.kind === "TARE") {
                         const res = await runTask("TARE", {
                             values: src,
-                            speedKmh: baseStore.rawChannels.GPS_Speed || null,
+                            speedKmh: alignedRawChannels.GPS_Speed || null,
                             timeMs: baseStore.timeMs
                         });
                         nextDerived[r.outputKey] = res.values;
@@ -861,7 +961,7 @@ export default function SandBox() {
                         const res = await runTask("MATLAB", {
                             expression: r.expression,
                             sourceArray: src,
-                            allChannelsMap: { ...baseStore.rawChannels, ...nextDerived }
+                            allChannelsMap: { ...alignedRawChannels, ...nextDerived }
                         });
                         nextDerived[r.outputKey] = res;
                     } else {
@@ -890,24 +990,37 @@ export default function SandBox() {
         return () => {
             cancelled = true;
         };
-    }, [baseStore, recipes, runTask]);
+    }, [alignedRawChannels, baseStore.timeMs, baseStore.fs, recipes, runTask]);
 
     const virtualTpsChannel = useMemo(() => {
         return computeVirtualTps({
-            rawChannels: baseStore.rawChannels,
+            rawChannels: alignedRawChannels,
             derivedChannels,
             timeMs: baseStore.timeMs,
             fs: baseStore.fs
         });
-    }, [baseStore, derivedChannels]);
+    }, [alignedRawChannels, derivedChannels, baseStore.timeMs, baseStore.fs]);
+
+    const virtualRpmResult = useMemo(() => {
+        return computeVirtualRpm({
+            rawChannels: alignedRawChannels,
+            derivedChannels,
+            timeMs: baseStore.timeMs,
+            fs: baseStore.fs,
+            speedAlreadyAligned: true
+        });
+    }, [alignedRawChannels, derivedChannels, baseStore.timeMs, baseStore.fs]);
 
     const allChannels = useMemo(() => {
-        const merged = { ...baseStore.rawChannels, ...derivedChannels };
+        const merged = { ...alignedRawChannels, ...derivedChannels };
         if (virtualTpsChannel) {
             merged.Virtual_TPS = virtualTpsChannel;
         }
+        if (virtualRpmResult?.values) {
+            merged.virtual_RPM = virtualRpmResult.values;
+        }
         return merged;
-    }, [baseStore.rawChannels, derivedChannels, virtualTpsChannel]);
+    }, [alignedRawChannels, derivedChannels, virtualTpsChannel, virtualRpmResult]);
 
     const allLabels = useMemo(() => {
         const merged = { ...baseStore.labels };
@@ -917,16 +1030,30 @@ export default function SandBox() {
         if (virtualTpsChannel) {
             merged.Virtual_TPS = "Virtual TPS";
         }
+        if (virtualRpmResult?.values) {
+            merged.virtual_RPM = "Virtual RPM";
+        }
         return merged;
-    }, [baseStore.labels, recipes, virtualTpsChannel]);
+    }, [baseStore.labels, recipes, virtualTpsChannel, virtualRpmResult]);
 
     const allUnits = useMemo(() => {
         const merged = { ...baseStore.units };
         if (virtualTpsChannel) {
             merged.Virtual_TPS = "%";
         }
+        if (virtualRpmResult?.values) {
+            merged.virtual_RPM = "RPM";
+        }
         return merged;
-    }, [baseStore.units, virtualTpsChannel]);
+    }, [baseStore.units, virtualTpsChannel, virtualRpmResult]);
+
+    const allAnomalies = useMemo(() => {
+        const merged = { ...(baseStore.anomalies || {}) };
+        if (virtualRpmResult?.anomalies?.length) {
+            merged.virtual_RPM = virtualRpmResult.anomalies;
+        }
+        return merged;
+    }, [baseStore.anomalies, virtualRpmResult]);
 
     const activeChartChannelKeys = useMemo(() => {
         return selectedTraceKeys.filter((k) => Boolean(allChannels[k]));
@@ -971,7 +1098,10 @@ export default function SandBox() {
                     key,
                     label: allLabels[key] || key,
                     unit: allUnits[key] || "",
-                    isDerived: key === "Virtual_TPS" || Boolean(derivedChannels[key]),
+                    isDerived:
+                        key === "Virtual_TPS" ||
+                        key === "virtual_RPM" ||
+                        Boolean(derivedChannels[key]),
                     stats
                 });
             }
@@ -1172,7 +1302,7 @@ export default function SandBox() {
 
     const handleCreateMatlabChannel = useCallback(
         async (outputKey, expression, sourceKey) => {
-            const src = baseStore.rawChannels[sourceKey];
+            const src = alignedRawChannels[sourceKey];
             await runTask("MATLAB", {
                 expression,
                 sourceArray: src,
@@ -1180,7 +1310,7 @@ export default function SandBox() {
             });
             handleAddRecipe({ id: outputKey, kind: "MATLAB", outputKey, sourceKey, expression });
         },
-        [baseStore.rawChannels, allChannels, runTask, handleAddRecipe]
+        [alignedRawChannels, allChannels, runTask, handleAddRecipe]
     );
 
     const toggleTraceChannel = (key) => {
@@ -1197,8 +1327,8 @@ export default function SandBox() {
             : null;
 
     const totalAnomalies = useMemo(() => {
-        return Object.values(baseStore.anomalies || {}).reduce((acc, list) => acc + list.length, 0);
-    }, [baseStore.anomalies]);
+        return Object.values(allAnomalies || {}).reduce((acc, list) => acc + list.length, 0);
+    }, [allAnomalies]);
 
     return (
         <div className="min-h-screen bg-gray-950 text-gray-100 p-4 md:p-6 space-y-5">
@@ -1489,7 +1619,10 @@ export default function SandBox() {
                                     <div className="flex flex-wrap gap-1.5 bg-gray-900/60 border border-gray-800 rounded-lg p-3">
                                         {Object.keys(allChannels).map((key) => {
                                             const active = selectedTraceKeys.includes(key);
-                                            const isDerived = key === "Virtual_TPS" || Boolean(derivedChannels[key]);
+                                            const isDerived =
+                                                key === "Virtual_TPS" ||
+                                                key === "virtual_RPM" ||
+                                                Boolean(derivedChannels[key]);
                                             return (
                                                 <button
                                                     key={key}
@@ -1513,7 +1646,7 @@ export default function SandBox() {
                                         allChannels={allChannels}
                                         labels={allLabels}
                                         units={allUnits}
-                                        anomalies={baseStore.anomalies}
+                                        anomalies={allAnomalies}
                                         timeMs={baseStore.timeMs}
                                         distanceM={allChannels.Distance}
                                         geoData={geoData}
@@ -1576,7 +1709,7 @@ export default function SandBox() {
 
                     {activeTab === "filters" && (
                         <FilterWorkbench
-                            rawChannels={baseStore.rawChannels}
+                            rawChannels={alignedRawChannels}
                             allChannels={allChannels}
                             residuals={residuals}
                             labels={allLabels}
@@ -1608,8 +1741,11 @@ export default function SandBox() {
                                 </thead>
                                 <tbody className="divide-y divide-gray-800">
                                     {Object.keys(allChannels).map((key) => {
-                                        const isDerived = key === "Virtual_TPS" || Boolean(derivedChannels[key]);
-                                        const issues = baseStore.anomalies?.[key] || [];
+                                        const isDerived =
+                                            key === "Virtual_TPS" ||
+                                            key === "virtual_RPM" ||
+                                            Boolean(derivedChannels[key]);
+                                        const issues = allAnomalies?.[key] || [];
                                         return (
                                             <tr key={key} className="hover:bg-gray-800/40">
                                                 <td className="py-2.5 px-4 font-mono text-indigo-300">{key}</td>
@@ -1732,7 +1868,9 @@ export default function SandBox() {
                                 {activeChartChannelKeys.map((key) => {
                                     const checked = exportSelectedKeys.includes(key);
                                     const isDerived =
-                                        key === "Virtual_TPS" || Boolean(derivedChannels[key]);
+                                        key === "Virtual_TPS" ||
+                                        key === "virtual_RPM" ||
+                                        Boolean(derivedChannels[key]);
                                     return (
                                         <label
                                             key={key}
